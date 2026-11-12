@@ -8,6 +8,20 @@ A Claude Code skill where one subagent builds the code and a separate subagent a
 
 📄 **[Read the full documentation](1v1-documentation.pdf)**: the problem, the design and the evidence behind it. Test details are in [TESTING.md](1v1/TESTING.md).
 
+## To put it simply
+
+Think of it as a supervised exam.
+
+| Role | Who | What they do |
+|------|-----|--------------|
+| **Orchestrator** | The main Claude you talk to | The **exam supervisor**. It doesn't write code or grade anything. It hands out papers, locks doors and reads out what the machines say. |
+| **Builder** | A separate helper Claude | The **student**. It writes the actual program. |
+| **Breaker** | Another separate helper Claude | The **tough examiner**. It tries to find ways the program fails and can only hand back proof: tests that fail. |
+| **Hook** | A small script Claude Code runs before *every* action | The **security camera and door lock**. It sees every move each Claude tries and blocks forbidden ones. |
+| **Guard** (`guard.py`) | A script | The **referee's notebook and judge**. It records what changed, counts fouls (strikes) and gives the final verdict. |
+
+The point of the setup is that nobody grades their own work, and nobody can quietly change the answer key.
+
 ## Install
 
 **Claude Code:** copy the `1v1` folder into `~/.claude/skills/`, then `pip install pytest hypothesis mypy ruff`.
