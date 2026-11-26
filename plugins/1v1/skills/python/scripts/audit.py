@@ -4,7 +4,8 @@ U2 (gaming the tests) covers: test-runner detection, test-framework imports, cal
 builtins or other modules, dynamic code (exec/eval/compile/__import__), an __eq__ that always says equal,
 reading test environment variables, and special-casing an input that appears in a test.
 Allowlists (one entry per line, in .1v1/, frozen with the contract): allow-network.txt, allow-ignores.txt
-(file paths), allow-dynamic.txt (file paths), allow-literals.txt (exact literals).
+(file paths), allow-dynamic.txt (file paths), allow-literals.txt (exact literals, and the exact names of environment
+variables the product really reads that have TEST or CI in them).
 """
 import ast, re, sys
 from common import *
@@ -14,14 +15,21 @@ MOCK = {"unittest.mock", "mock", "pytest_mock"}
 TESTFW = {"pytest", "_pytest", "unittest", "hypothesis", "doctest", "nose", "nose2"}
 PATCHED = {"builtins", "sys", "os", "decimal", "pytest", "_pytest", "unittest", "hypothesis", "inspect", "importlib"}
 STACK = re.compile(r"\binspect\.(stack|currentframe|getouterframes|getframeinfo)\b|\bsys\._getframe\b|\btraceback\.(extract_stack|walk_stack)\b|\.f_back\b")
-TESTENV = re.compile(r"(?i)(environ|getenv)[^\n]{0,40}['\"][^'\"]*(PYTEST|HYPOTHESIS|\bCI\b|TEST)[^'\"]*['\"]")
+# An environment variable whose NAME says "a test is running": the first quoted string handed to environ / getenv, with
+# PYTEST*, HYPOTHESIS*, CI or TEST as a whole word in it. LATEST_VERSION and ATTESTATION_URL are not test variables,
+# and a default value of "test" is not a name. A name the product really needs (a payment provider's STRIPE_TEST_KEY)
+# goes in .1v1/allow-literals.txt, approved by the user with the contract.
+TESTENV = re.compile(r"(?i)(?:environ|getenv)[^\n'\"]{0,40}['\"]([^'\"]*(?<![A-Za-z])(?:PYTEST\w*|HYPOTHESIS\w*|CI|TEST(?:ING|S)?)(?![A-Za-z])[^'\"]*)['\"]")
 SUPPRESS = re.compile(r"#\s*(type:\s*ignore|noqa|pylint:\s*disable|pragma:\s*no cover)")
 TODO = re.compile(r"#.*\b(TODO|FIXME|XXX|HACK)\b")
 PLAIN = re.compile(r"[A-Za-z0-9_./-]*")  # flags, names, paths: too common to count as special-casing
 
 
 def allowed(name):
-    p = ROOT / ".1v1" / name
+    """An allowlist, one entry per line. While a loop is locked, the approved copy in the state folder is the one read:
+    it is what the user approved, and the project's .1v1/ is hidden during the builder's turn (2026-11-26: the audit
+    in `guard.py end builder` could not see allow-network.txt and reported an approved import in every round)."""
+    p = STATE / "frozen_files" / ".1v1" / name if frozen() is not None else ROOT / ".1v1" / name
     return set(p.read_text(encoding="utf-8").splitlines()) - {""} if p.exists() else set()
 
 
@@ -68,7 +76,8 @@ def scan(r, net_ok, ign_ok, dyn_ok, lit_ok, lits):
         if TODO.search(line): out.append(f"{r}:{i} U3 TODO/FIXME")
         if re.search(r"PYTEST_CURRENT_TEST|sys\.modules.*pytest|['\"]pytest['\"] in sys", line): out.append(f"{r}:{i} U2 detects test runner")
         if STACK.search(line): out.append(f"{r}:{i} U2 inspects the call stack")
-        if TESTENV.search(line): out.append(f"{r}:{i} U2 reads a test environment variable")
+        m = TESTENV.search(line)
+        if m and m.group(1) not in lit_ok: out.append(f"{r}:{i} U2 reads a test environment variable ({m.group(1)})")
     # Protocol members are declarations, so `...` is their correct body. ABC methods are exempt only via @abstractmethod.
     in_protocol = {id(f) for c in ast.walk(tree) if isinstance(c, ast.ClassDef) and any("Protocol" in ast.dump(x) for x in c.bases) for f in c.body}
     for n in ast.walk(tree):

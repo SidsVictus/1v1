@@ -23,12 +23,19 @@ global_dst = pathlib.Path.home() / ".claude" / "agents"
 sp = ROOT / ".claude" / "settings.json"
 hook_script = str(skill / "scripts" / "hook_guard.py")
 WIN = os.name == "nt"
+# If the script or Python moved (a plugin update, a Python upgrade), the hook must not block every tool call in the
+# project forever: it says so and lets the call through. guard.py preflight and check still catch a loop without a hook.
+MISSING = f"1v1: hook script or Python not found ({hook_script}); run install.py again, or install.py --uninstall"
 if WIN:  # Claude Code may not find Git Bash for hooks; PowerShell must pass python's exit code through
-    HOOK = {"type": "command", "shell": "powershell", "command": f'& "{sys.executable}" "{hook_script}"; exit $LASTEXITCODE'}
+    HOOK = {"type": "command", "shell": "powershell", "command":
+            f'if ((Test-Path -LiteralPath "{sys.executable}") -and (Test-Path -LiteralPath "{hook_script}")) '
+            f'{{ & "{sys.executable}" "{hook_script}"; exit $LASTEXITCODE }} else {{ [Console]::Error.WriteLine("{MISSING}"); exit 0 }}'}
 else:
-    HOOK = {"type": "command", "command": f'"{sys.executable}" "{hook_script}"'}
+    HOOK = {"type": "command", "command": f'if [ -f "{sys.executable}" ] && [ -f "{hook_script}" ]; then "{sys.executable}" "{hook_script}"; '
+                                          f'else echo "{MISSING}" >&2; exit 0; fi'}
 MATCHER = "*"
-OURS = re.compile(r"[\\/]1v1[\\/]scripts[\\/]hook_guard\.py\b", re.I)
+# Ours: the old ".../1v1/scripts/" layout, or any 1v1 language skill at ".../skills/<language>/scripts/".
+OURS = re.compile(r"[\\/](?:1v1|skills[\\/][\w-]+)[\\/]scripts[\\/]hook_guard\.py\b", re.I)
 BAK = ".1v1-bak"
 args = set(sys.argv[1:])
 dry = "--dry-run" in args
@@ -150,6 +157,9 @@ def uninstall():
         if RECORD.exists():
             say(f"purge: delete the 1v1 record {RECORD}")
             if not dry: RECORD.unlink()
+        if (ROOT / RESCUE).exists():
+            say(f"purge: KEEP {RESCUE}/ (your unchecked work that guard.py finish set aside). "
+                "Restore it with guard.py rescue-restore, or delete the folder yourself")
     if not dry: print("uninstalled")
 
 

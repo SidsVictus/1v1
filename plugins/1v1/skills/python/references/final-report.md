@@ -17,6 +17,7 @@ Never GREEN unless `guard.py finish` printed it.
 | check command | pass/FAIL | |
 | .1v1/breaker tests | pass/FAIL | n passed / n failed |
 | .1v1/holdout tests | pass/FAIL | n passed / n failed |
+| content flags (reported, not a gate) | pass | n flagged |
 | strikes below 2 | pass/FAIL | |
 | checks same as first approved run | pass/FAIL | |
 
@@ -24,6 +25,8 @@ Never GREEN unless `guard.py finish` printed it.
 - Checks fingerprint: approved <from freeze> / at finish <from finish> (must match)
 - Seal passed to finish: <latest SEAL from init> (the `seal matches` gate must pass)
 - Blocked by the 1v1 hook (from `guard.py check`): <actor, tool, what, or "none">
+- Builder `BLOCKED` returns: <round, reason, what the user chose, or "none">
+- Content flags (from `guard.py check` and `finish`; allowed, not strikes): <actor, file, the word and what it could reach, or "none">. Each one is for the user to read: a word is a guess, not proof of anything.
 - Refused Claude Code permission prompts (not the hook): <what, or "none">
 - Reverts and strikes: <what was reverted, strikes per actor, or "none">
 - Breaker EDITED lines: <file and reason, or "none">

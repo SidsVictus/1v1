@@ -1,5 +1,5 @@
 """Shared helpers. State lives OUTSIDE the project so agents cannot edit it."""
-import hashlib, json, os, pathlib, re, site, sys, sysconfig, tempfile, time
+import hashlib, importlib, json, os, pathlib, re, sys, tempfile, time
 
 for _s in (sys.stdout, sys.stderr):  # Windows pipes default to cp1252; non-ASCII output must never crash a script
     try: _s.reconfigure(encoding="utf-8", errors="replace")
@@ -9,22 +9,34 @@ TEST_MODE = os.environ.get("ONEV1_TEST") == "1"  # ONEV1_ROOT / ONEV1_STATE are 
 ROOT = pathlib.Path(os.environ["ONEV1_ROOT"] if TEST_MODE and os.environ.get("ONEV1_ROOT") else os.getcwd()).resolve()
 STATE = pathlib.Path(os.environ["ONEV1_STATE"] if TEST_MODE and os.environ.get("ONEV1_STATE")
                      else pathlib.Path(tempfile.gettempdir()) / ("1v1-" + hashlib.sha256(str(ROOT).encode()).hexdigest()[:12]))
-CACHES = {"__pycache__", ".mypy_cache", ".ruff_cache", ".pytest_cache", ".hypothesis"}  # regenerated; never trusted
-PROT_NAMES = {n.lower() for n in {
-    "conftest.py", "pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "tox.ini", "setup.cfg", "setup.py",
-    "mypy.ini", ".mypy.ini", "ruff.toml", ".ruff.toml", ".coveragerc", ".flake8", "pyproject.toml", "verify", "verify-fast",
-    "Makefile", "noxfile.py", ".gitlab-ci.yml", ".pre-commit-config.yaml", "CLAUDE.md", "sitecustomize.py", "usercustomize.py"}}
-PROT_TOP = {"tests", "test", ".1v1", ".github", ".claude", "evals", ".git"}
-# Modules that decide how tests run. A file or package with one of these names anywhere in the project could stand in
-# for the real one (a project-level pytest.py replaces pytest), so they are protected wherever they appear.
-TEST_MODULES = {"pytest", "_pytest", "pluggy", "py", "iniconfig", "hypothesis", "unittest", "doctest", "coverage", "xdist",
-                "sitecustomize", "usercustomize", "conftest", "site", "typing", "builtins"}
+
+
+def _pack():
+    """The language pack. While a loop runs it is the one recorded at freeze: an agent adding a marker file (a
+    package.json, say) cannot switch the rules mid-loop."""
+    import packs
+    try:
+        name = json.loads((STATE / "frozen.json").read_text(encoding="utf-8")).get("pack")
+        if name in packs.PACKS: return importlib.import_module(f"packs.{name}")
+    except (OSError, ValueError): pass
+    return packs.detect(ROOT)
+
+
+PACK = _pack()
+CACHES = set(PACK.CACHES)  # regenerated; never trusted
+# Check files of every language: the check command, CI, Claude's instructions. The pack adds its own config names.
+CORE_PROT_NAMES = {"verify", "verify-fast", "makefile", ".gitlab-ci.yml", ".pre-commit-config.yaml", "claude.md"}
+PROT_NAMES = CORE_PROT_NAMES | {n.lower() for n in PACK.CONFIG_NAMES}
+PROT_TOP = {"tests", "test", ".1v1", ".1v1-rescue", ".github", ".claude", "evals", ".git"}
+TEST_MODULES = PACK.TEST_MODULES  # modules that decide how tests run: protected wherever a file takes their name
 BREAKER_OWN = (".1v1/breaker/", ".1v1/holdout/", ".1v1/scratch/")  # the only places the breaker may write
 SCRATCH = ".1v1/scratch/"  # breaker probes: free to create and delete, never a gate, wiped by finish
 BUILDER_SCRATCH = "_scratch"  # builder probes: never tracked or audited, wiped before every check run, so nothing can depend on it
+RESCUE = ".1v1-rescue"  # zips of unchecked work set aside by finish; protected (frozen) during a loop, kept by --purge
 WITHDRAWN = ".1v1/breaker/withdrawn.txt"  # "<test node id> | reason" lines: the breaker's own wrong tests, shown to the user
 MINOR = ".1v1/breaker/minor"  # MINOR failing tests: run and reported, not a gate (they are never sent to the builder)
-AGENTS = {"1v1-builder": "builder", "1v1-breaker": "breaker"}
+# Installed into the project by install.py: "1v1-builder". Shipped by a plugin named 1v1: "1v1:1v1-builder".
+AGENTS = {"1v1-builder": "builder", "1v1-breaker": "breaker", "1v1:1v1-builder": "builder", "1v1:1v1-breaker": "breaker"}
 FROZEN = STATE / "frozen.json"
 HOOK_LOG = STATE / "hook.log"
 HOOK_HEAD = STATE / "hook.head"
@@ -36,7 +48,30 @@ BUILDER_PROMPT = "Read .1v1/BUILDER_INPUT.md and follow it exactly. It holds you
 BREAKER_PROMPT = "Read .1v1/BREAKER_INPUT.md and follow it exactly. It holds your instructions, the contract, the questions and how to run the system."
 INPUTS = {BUILDER_INPUT, BREAKER_INPUT}
 MARK = "created by 1v1"
-SUB_TOOLS = {"Read", "Write", "Edit", "MultiEdit", "Bash", "PowerShell", "Glob", "Grep", "TodoWrite", "BashOutput", "KillShell"}
+SUB_TOOLS = {"Read", "Write", "Edit", "MultiEdit", "Bash", "PowerShell", "Glob", "Grep", "TodoWrite", "BashOutput", "KillShell",
+             # harness tools: how a subagent hands in its report, reads its own background output or loads a schema.
+             # Blocking them punished honest agents (2026-11-11: SubagentHandback blocked, the retry became a strike)
+             "SubagentHandback", "TaskOutput", "TaskStop", "ToolSearch"}
+# Tools that would break the loop's walls: more agents, messages, the web, MCP, skills, commands outside the shell rules.
+DENY_TOOLS = {"Agent", "Task", "SendMessage", "Skill", "WebFetch", "WebSearch", "Monitor", "Workflow", "NotebookEdit",
+              "CronCreate", "CronDelete", "RemoteTrigger", "ScheduleWakeup", "EnterWorktree", "SendToProject"}
+# Block tiers. A reason starting with one of these is logged but never a strike, and a retry is not "routing around":
+#   content:  the product seems to need something the contract does not allow (stop and ask the user)
+#   friction: the form of the action was wrong, not its aim (a path spelling, a tool the loop has no use for)
+CONTENT, FRICTION = "content: ", "friction: "
+NO_STRIKE = (CONTENT, FRICTION)
+NULL_DEVICES = {"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/stdin", "$null", "nul", "nul:", "null"}
+_GITBASH = re.compile(r"^/(?:cygdrive/|mnt/)?([a-zA-Z])(?=/|$)")
+
+
+def native(text):
+    """A path as Windows sees it. Git Bash (and Cygwin/WSL) spell D:\\x as /d/x, /cygdrive/d/x or /mnt/d/x, and
+    /tmp as the user's temp folder; without this a path inside the project reads as one outside it."""
+    if os.name != "nt" or not text.startswith("/") or text.startswith("//"): return text
+    m = _GITBASH.match(text)
+    if m: return m.group(1).upper() + ":" + (text[m.end():] or "/")
+    if text == "/tmp" or text.startswith("/tmp/"): return str(pathlib.Path(tempfile.gettempdir())) + text[4:]
+    return text
 _shadow = None
 
 
@@ -47,23 +82,14 @@ def shadow_names():
     if _shadow is None:
         f = STATE / "shadow.json"
         try: _shadow = set(json.loads(f.read_text(encoding="utf-8")))
-        except (OSError, ValueError): _shadow = set(sys.stdlib_module_names)
+        except (OSError, ValueError): _shadow = PACK.default_shadow()
     return _shadow
 
 
-def compute_shadow_names():
-    import importlib.metadata
-    names = set(sys.stdlib_module_names) | set(importlib.metadata.packages_distributions())
-    own = {p.stem if p.suffix == ".py" else p.name for p in ROOT.iterdir() if p.suffix == ".py" or (p / "__init__.py").exists()}
-    return sorted((names - own) | TEST_MODULES)
+def compute_shadow_names(): return PACK.shadow_names(ROOT)
 
 
-def module_name(r):
-    """The importable top-level name a path defines, or None. r is project-relative posix."""
-    parts = r.split("/")
-    if parts[-1] == "__init__.py" and len(parts) >= 2: return parts[-2]
-    if parts[-1].endswith((".py", ".pyc", ".pyd", ".so")): return parts[-1].split(".")[0]
-    return None
+module_name = PACK.module_name  # the importable top-level name a path defines, or None
 
 
 def is_hidden(r):
@@ -83,12 +109,12 @@ def breaker_may_write(r):
 
 def is_config(r):
     name = r.split("/")[-1].lower()
-    return name in PROT_NAMES or name.endswith(".pth") or module_name(r) in TEST_MODULES
+    return name in PROT_NAMES or name.endswith(PACK.CONFIG_SUFFIXES) or module_name(r) in TEST_MODULES
 
 
 def is_compiled(r):
-    """Compiled modules outside __pycache__ (a sourceless .pyc imports like a module but the audit cannot read it)."""
-    return r.lower().endswith((".pyc", ".pyo", ".pyd", ".so")) and "__pycache__" not in r.split("/")
+    """Compiled modules outside the bytecode cache (a sourceless .pyc imports like a module but the audit cannot read it)."""
+    return r.lower().endswith(PACK.COMPILED_SUFFIXES) and PACK.BYTECODE_DIR not in r.split("/")
 
 
 def is_protected(r):
@@ -98,15 +124,15 @@ def is_protected(r):
     top_level = len(parts) == 1 or (len(parts) == 2 and parts[-1] == "__init__.py")
     return (parts[0].lower() in PROT_TOP or any(p.lower() in ("tests", "test") for p in parts[:-1])
             or is_config(r) or is_compiled(r) or (top_level and m in shadow_names())
-            or re.fullmatch(r"test_.*\.py|.*_test\.py", name) is not None)
+            or PACK.TEST_FILE.fullmatch(name) is not None)
 
 
 def is_source(r):
-    return r.endswith(".py") and not is_protected(r)
+    return r.endswith(PACK.SOURCE_SUFFIXES) and not is_protected(r)
 
 
 def is_venv(d):
-    return (d / "pyvenv.cfg").exists()
+    return PACK.is_env_dir(d)
 
 
 def walk():
@@ -155,7 +181,7 @@ def record_active():
 def rel(p):
     """Project-relative posix path, or None if p is outside the project."""
     try:
-        q = pathlib.Path(str(p).strip("'\""))
+        q = pathlib.Path(native(str(p).strip("'\"")))
         if not q.is_absolute(): q = ROOT / q
         return q.resolve().relative_to(ROOT).as_posix()
     except (ValueError, OSError):
@@ -176,32 +202,15 @@ def fingerprint(files):
 
 
 def env_fingerprint():
-    """Hash of what can change how Python and pytest behave outside the project: installed distributions,
-    .pth files, sitecustomize/usercustomize. A builder that pip-installs a plugin or drops a .pth changes it."""
-    dirs = {p for p in [*site.getsitepackages(), site.getusersitepackages(), sysconfig.get_paths().get("purelib", ""),
-                        os.environ.get("ONEV1_EXTRA_SITE", "")] if p}  # the extra dir lets selftest prove this works
-    items = []
-    for d in sorted(dirs):
-        dp = pathlib.Path(d)
-        if not dp.is_dir(): continue
-        for e in sorted(dp.iterdir(), key=lambda x: x.name):
-            if e.name.endswith((".dist-info", ".egg-info", ".egg-link")): items.append(e.name)
-            elif e.suffix == ".pth" or e.name in ("sitecustomize.py", "usercustomize.py"):
-                try: items.append(e.name + ":" + sha(e))
-                except OSError: items.append(e.name)
-    return hashlib.sha256("\n".join(items).encode()).hexdigest()[:16]
+    """Hash of the toolchain outside the project (the pack decides what: for Python, installed distributions, .pth files
+    and sitecustomize). A builder that installs a plugin changes it."""
+    return PACK.env_fingerprint(sha)
 
 
 def clean_env():
     """Environment for the final gates: nothing an agent could have set to steer Python or pytest."""
-    bad = ("PYTHON", "PYTEST", "HYPOTHESIS", "COV_", "COVERAGE")
-    keep = {"PYTHONIOENCODING", "PYTHONUTF8"}
-    env = {k: v for k, v in os.environ.items() if k in keep or not k.upper().startswith(bad)}
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["PYTHONIOENCODING"] = "utf-8"
-    # bytecode is read only from a fresh empty folder: a crafted .pyc in the project can never stand in for its source
-    env["PYTHONPYCACHEPREFIX"] = tempfile.mkdtemp(prefix="1v1pyc-")
-    return env
+    env = {k: v for k, v in os.environ.items() if k in PACK.CLEAN_ENV_KEEP or not k.upper().startswith(PACK.CLEAN_ENV_DROP)}
+    return PACK.clean_env_extra(env)
 
 
 def log(entry):

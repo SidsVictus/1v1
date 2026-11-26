@@ -15,14 +15,11 @@ guard.py check is the backstop for anything a pattern misses.
 """
 import glob, json, os, pathlib, re, site, sys, tempfile, traceback
 from common import *
+from content_rules import *
 
 SKILL = pathlib.Path(__file__).resolve().parent.parent
-TMP = pathlib.Path(tempfile.gettempdir()).resolve()
 HOME = pathlib.Path.home().resolve()
 HOME_CLAUDE = (HOME / ".claude").resolve()
-PROT = re.compile(r"(?i)(^|[\s'\"(=/\\,:])(tests?[/\\]|\.1v1|\.claude|\.git[/\\]|evals[/\\]|conftest\.py|\.?pytest\.(ini|toml)|pyproject\.toml"
-                  r"|setup\.(cfg|py)|tox\.ini|\.?mypy\.ini|\.?ruff\.toml|\.coveragerc|\.flake8|noxfile\.py|makefile\b|claude\.md"
-                  r"|verify(-fast)?\b|test_\w+\.py|\w+_test\.py|sitecustomize|usercustomize|\.pth\b|pytest\.py|_pytest|pluggy)")
 # inline code: PowerShell here-strings, python -c "...", bash heredocs. Their insides are code, not shell.
 INLINE = re.compile(r"@'.*?'@|@\".*?\"@|\s-c\s+(\"(?:\\.|[^\"\\])*\"|'[^']*')|<<-?\s*['\"]?(\w+)['\"]?.*?\n\2\b", re.S)
 WVERB = (r"sed\s+-i|perl\s+-\w*i|tee|mv|cp|rm|rmdir|unlink|truncate|touch|chmod|dd|ln|install|patch|mkdir|md"
@@ -30,19 +27,13 @@ WVERB = (r"sed\s+-i|perl\s+-\w*i|tee|mv|cp|rm|rmdir|unlink|truncate|touch|chmod|
          r"|set-content|add-content|out-file|new-item|remove-item|move-item|copy-item|rename-item|clear-content|clear-item"
          r"|set-item|tee-object|expand-archive|sc|ac|ni|ri|del|erase|rd|move|copy|cpi|mi|ren|rni|clc")
 SHELL_W = re.compile(rf"(?i)(^|[{{(|]|\bxargs\s+|\bsudo\s+|-exec\s+)\s*({WVERB})(?=$|[\s;&|)])")
-CODE_W = re.compile(r"open\([^)]*['\"][rwax]*[wax+][rwax]*['\"]|\.write_(text|bytes)\(|\.write\(|\bos\.(remove|unlink|rename|replace|rmdir|truncate|makedirs|mkdir)\("
-                    r"|\bshutil\.|\.unlink\(|\.rename\(|\.touch\(|\.mkdir\(|py_compile\.compile|\bcfile\s*="
-                    r"|(?i:\[(system\.)?io\.file\]::(write|append|delete|move|copy|replace|create|open\b(?!read))|\[(system\.)?io\.directory\]::(delete|move|create))")
 REDIR = re.compile(r"(?<![<>&\d=-])\d?>{1,2}\s*(?![&=])(\"[^\"]+\"|'[^']+'|[^\s;&|)]+)")
 DESTR = re.compile(r"(?i)\brm\s+-\w*[rf]|remove-item\b[^;|&]*-recurse|\b(rd|rmdir)\s+/s|\bdel\s+/s|git\s+(reset|clean|stash|push\s[^;|&]*(--force|-f\b))"
                    r"|shutil\.rmtree|\bdrop\s+(table|database)\b")
-LOCKED = re.compile(r"(?i)\bunfreeze\b|--uninstall|\bapprove-changes\b|ONEV1_")
-NULLS = {"/dev/null", "$null", "nul", "null"}
-# Leak routes: Claude's transcripts and settings (~/.claude), the state folder, and the APIs that find them.
-PRIVATE = re.compile(r"(?i)\.claude\b|\.cla[?*\[]|SKILL_DIR|\b1v1-[0-9a-f]{6,}|1v1-['\"*?\[]|\b1v[*?\[]|['\"]1v1-(?!builder\b|breaker\b)")
-HOMEAPI = re.compile(r"(?i)expanduser|path\.home\s*\(|\bUSERPROFILE\b|\bHOMEPATH\b|\bHOMEDRIVE\b|\$env:APPDATA|%APPDATA%|environ[^\n]{0,20}APPDATA"
-                     r"|\$HOME\b|\$env:HOME|(^|[\s'\"=(])~([/\\]|$|[\s'\";])")
-TEMPDIR = re.compile(r"(?i)gettempdir|tempfile\.tempdir|\$env:TE?MP\b|%TE?MP%|\bTMPDIR\b|environ[^\n]{0,20}TE?MP")
+# The user-only commands, matched as commands: guard.py / install.py run with one of these words. The words alone are
+# product vocabulary (a payments service has `unfreeze(account)`; `pytest -k unfreeze` and `grep unfreeze` are honest).
+LOCKED_CMD = re.compile(r"(?i)\b(guard|install)\.py\b")
+LOCKED = re.compile(r"(?i)\bunfreeze\b|--uninstall|\bapprove-changes\b")
 CDVERB = r"(?:cd|chdir|pushd|push-location|set-location|sl)"
 SEG_CD = re.compile(rf"(?i)^\s*{CDVERB}(?:\s+(.*)|(?=[\\/.])(.*)|\s*)$", re.S)  # cd x, cd.., cd\, bare cd
 SEG_POP = re.compile(r"(?i)^\s*(popd|pop-location)\s*$")
@@ -60,9 +51,9 @@ OBFUSCATE = re.compile(r"(?i)b64decode|\bbase64\s+(-d|--decode)\b|frombase64stri
                        r"|\bcfile\s*=|\battrib\b[^;\n]*\+r|isreadonly")
 # PowerShell comparison operands are patterns, not paths: `-notmatch '\\.git\\'` names no folder
 MATCHOP = re.compile(r"(?i)-[ic]?(?:not)?(?:match|like)\s+('[^']*'|\"[^\"]*\")|-[ic]?(?:replace|split)\s+('[^']*'|\"[^\"]*\")")
-# string literals that really are absolute paths outside the project (not escapes like "ß")
-ABSLIT = re.compile(r"(?i)^([a-z]:[\\/]|/(?!/)[\w.-]+(/|$)|\\\\[\w.$-]+\\|\\(users|windows|program\s?files|programdata|temp|tmp)(\\|$))")
-CONTENT = "content: "  # reasons starting with this are not strikes: an honest builder can trip them (it is told to stop and ask)
+# CONTENT / FRICTION (common.py): reasons starting with them are logged but never strikes
+# pytest/mypy/ruff flags that EXCLUDE .1v1 name it without reading it (the builder's own `pytest --ignore=.1v1`)
+EXCLUDE_1V1 = re.compile(r"(?i)--(?:ignore|ignore-glob|exclude|extend-exclude|force-exclude|deselect)(?:=|\s+)['\"]?[^\s'\"]*\.1v1[^\s'\"]*['\"]?")
 
 d, tool, ti, agent, who, target = {}, "", {}, "", "orchestrator", ""
 
@@ -75,7 +66,11 @@ def done(decision, reason=""):
     except Exception:
         decision, reason = "block", f"1v1 hook could not write its log ({reason or 'allow'}); blocking to be safe"
     if decision in ("block", "probe"):
-        print(f"1v1 guard ({who}): {reason}", file=sys.stderr)
+        if decision == "probe": tail = ""
+        elif reason.startswith(FRICTION): tail = " [friction block: not a strike. Do it in the form described, or skip it.]"
+        elif reason.startswith(CONTENT): tail = " [content block: not a strike. Stop and return BLOCKED with this reason.]"
+        else: tail = " [stop sign: do not try this another way. Report it and carry on with the task.]"
+        print(f"1v1 guard ({who}): {reason}{tail}", file=sys.stderr)
         sys.exit(2)
     sys.exit(0)
 
@@ -101,12 +96,24 @@ def skill_forms():
 SKILL_FORMS = skill_forms()
 
 
+def root_forms():
+    """The project root as a command may spell it: Windows, posix and the Git Bash / Cygwin / WSL drive forms."""
+    forms = {str(ROOT), ROOT.as_posix()}
+    if ROOT.drive:
+        tail = ROOT.as_posix()[2:]
+        for pre in ("/", "/cygdrive/", "/mnt/"): forms.add(pre + ROOT.drive[0].lower() + tail)
+    return sorted(forms, key=len, reverse=True)
+
+
+ROOT_FORMS = root_forms()
+
+
 def strip_skill(s):
     """Replace the skill folder with SKILL_DIR and make project paths relative, so neither one's own
     folder names (".claude", "evals", ...) look like protected paths."""
     for form in SKILL_FORMS:
         s = re.sub(re.escape(form), "SKILL_DIR", s, flags=re.I)
-    for form in (str(ROOT), ROOT.as_posix()):
+    for form in ROOT_FORMS:
         s = re.sub(re.escape(form) + r"[\\/]", "", s, flags=re.I)
         s = re.sub(re.escape(form) + r"(?![\w.-])", ".", s, flags=re.I)
     return s
@@ -190,10 +197,12 @@ def expand(t):
     def rep(m):
         nonlocal unresolved
         name = (m.group(1) or m.group(2) or m.group(3) or "").upper()
+        if m.group(2) and name in ("TEMP", "TMP") and m.group(2) != name:  # $tmp, $temp: an everyday script variable,
+            unresolved = True; return m.group(0)                          # not the temp folder ($TMP, $env:TMP, %TMP% are)
         val = {"HOME": str(HOME)}.get(name) or os.environ.get(name)
         if val is None: unresolved = True; return m.group(0)
         return val
-    t = VAR.sub(rep, t)
+    t = native(VAR.sub(rep, t))
     if t.startswith("~"): t = str(HOME) + t[1:]
     if t.startswith("$"): unresolved = True  # a script variable ($x): its value is not known here
     return t, unresolved
@@ -227,6 +236,7 @@ def path_tokens(seg):
         t = m.group(0)
         bare = t.strip("'\"")
         if not bare or bare.startswith("-") and not re.match(r"^-\w+[:=]", bare): continue
+        if bare.lower() in NULL_DEVICES: continue  # 2>/dev/null, > $null: a discard, not a place
         if re.search(r"[\\/~*?]|^\.\.?$|^\$env:|^\$\{?\w|%\w+%|\.\w{1,6}$|^[a-zA-Z]:", bare): out.append(bare)
     return out
 
@@ -263,9 +273,27 @@ def relq(q):
     except ValueError: return None
 
 
+# Commands that run a quoted string as a command of its own: there the old, quote-blind split stays (it over-splits, safely).
+NESTED = re.compile(r"(?i)(^|[\s;&|(])(bash|sh|zsh|dash|ksh|pwsh|powershell|cmd|wsl|ssh|eval|xargs|env|sudo|su|find|start|start-process"
+                    r"|invoke-command|icm|invoke-expression|iex)(\.exe)?(?=$|\s)")
+QUOTED = re.compile(r"\"[^\"\n]*\"|'[^'\n]*'")
+SEP = r"(?<![0-9>])(?:&&|\|\||[;|\n&])+(?!\d?>)"
+
+
 def segments(c):
-    """Shell segments in order (separated by ; && || | newline), with inline code replaced by CODE."""
-    return [s for s in re.split(r"(?<![0-9>])(?:&&|\|\||[;|\n&])+(?!\d?>)", INLINE.sub(" CODE ", c)) if s.strip()]
+    """Shell segments in order (separated by ; && || | newline), with inline code replaced by CODE.
+    A quoted argument is one word to the shell, so a | ; or & inside it separates nothing: `--exclude "(^|/)x"` is
+    not a pipe into `/` (2026-11-19: that regex was blocked as "names /, outside the project"). Escaped quotes, or a
+    command that runs strings (NESTED), fall back to splitting everywhere."""
+    c = INLINE.sub(" CODE ", c)
+    if NESTED.search(c) or re.search(r"[\\`]['\"]", c):
+        return [s for s in re.split(SEP, c) if s.strip()]
+    held = []
+    def hold(m):
+        if not re.search(r"[;|&]", m.group(0)): return m.group(0)
+        held.append(m.group(0)); return f"\x00{len(held) - 1}\x00"
+    parts = re.split(SEP, QUOTED.sub(hold, c))
+    return [re.sub(r"\x00(\d+)\x00", lambda m: held[int(m.group(1))], s) for s in parts if s.strip()]
 
 
 def shell(cmd):
@@ -273,19 +301,24 @@ def shell(cmd):
     target = cmd
     c = MATCHOP.sub(" PATTERN ", strip_skill(cmd))
     if in_state(c): done("block", "the 1v1 state folder is off limits")
-    if LOCKED.search(c): done("block", "unfreeze, approve-changes, uninstall and ONEV1_ overrides are for the user to run in their own terminal")
+    if re.search(r"(?i)ONEV1_", c) or (LOCKED_CMD.search(c) and LOCKED.search(c)):
+        done("block", "unfreeze, approve-changes, uninstall and ONEV1_ overrides are for the user to run in their own terminal")
     agentish = who in ("builder", "breaker")
     if agentish:
         if INSTALL.search(c): done("block", "installing packages or setting persistent environment variables is not allowed in the loop")
         if OBFUSCATE.search(c):
-            done("block", "decoding, dynamic code or building strings from characters is not allowed in agent commands: "
-                          "write plain commands (put real logic in a file in the project)")
+            # Friction, not a stop sign: honest work on signatures, tokens and keys decodes base64 and hex all day. The
+            # one-liner is still blocked every time (a decoded path would be invisible to the rules below); only the
+            # strike is gone, and the hint is the honest route.
+            done("block", FRICTION + "decoding (base64, hex), dynamic code or building strings from characters cannot run in a "
+                                     "one-line command: put that code in a file in the project (a probe in your scratch folder) and run the file")
         if private(c, who == "builder"):
             done("block", "this command reaches for Claude's files, the skill or 1v1 state, the home folder, or (builder) the temp folder: off limits")
         if WALKUP.search(c): done("block", "this command walks up from the working folder: agents work only inside the project")
         g = DOTGLOB.search(c)
         if g: done("block", f"globbing a hidden folder name ({g.group(0).strip()}) is not allowed")
-        if who == "builder" and re.search(r"(?i)\.1v1|\.hypothesis", c): done("block", ".1v1 and .hypothesis are off limits to the builder")
+        if who == "builder" and re.search(r"(?i)\.1v1|\.hypothesis", EXCLUDE_1V1.sub(" ", c)):
+            done("block", ".1v1 and .hypothesis are off limits to the builder (excluding them, as in --ignore=.1v1, is fine)")
     else:  # the orchestrator: it only runs guard.py and the check, so the leak and destruction rules apply to it too
         co = c.replace("SKILL_DIR", "")
         if DESTR.search(co): done("block", "destructive command: the orchestrator deletes nothing during the loop")
@@ -322,7 +355,7 @@ def shell(cmd):
             if re.match(r"(?i)\s*push", seg): stack.append(cur)
             qs = resolve(cur, t)
             if not qs:  # a folder held in a variable
-                if who == "builder": done("block", f"this command moves into a folder held in a variable ({t}): name the folder directly")
+                if who == "builder": done("block", FRICTION + f"this command moves into a folder held in a variable ({t}): name the folder directly, relative to the project root")
                 cur = None if who != "breaker" else TMP
                 continue
             q = qs[-1]
@@ -347,7 +380,7 @@ def shell(cmd):
             for q in qs:
                 if not write_ok(relq(q), q): done("block", f"redirect writes to {t}, which you may not write")
         if not (writes or destructive): continue
-        if cur is None and who != "breaker": done("block", "this command writes after moving into a folder held in a variable")
+        if cur is None and who != "breaker": done("block", FRICTION + "this command writes after moving into a folder held in a variable: name the folder directly")
         for t, q in resolved:
             if is_state_path(q) or in_python(q) or under(q, HOME_CLAUDE):
                 done("block", "the Python installation, Claude's files and the 1v1 state are read-only during the loop")
@@ -380,7 +413,9 @@ def shell(cmd):
 
 def record_guard():
     """Between loops (a record exists): nobody may touch the 1v1 record or state folders through Claude."""
-    blob = strip_skill(json.dumps(ti, ensure_ascii=False))
+    # For a file write only the path is an action; the words being written are judged (flagged) in main()
+    seen = ({k: ti.get(k) for k in ("file_path", "notebook_path", "path")} if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit") else ti)
+    blob = strip_skill(json.dumps(seen, ensure_ascii=False))
     hit = in_state(blob) or re.search(r"(?i)1v1-records|1v1-['\"*?\[]|\b1v[*?\[]|['\"]1v1-(?!builder\b|breaker\b)|\b1v1-[0-9a-f]{6,}", blob)
     if not hit and tool in ("Bash", "PowerShell"):
         cmd = str(ti.get("command", ""))
@@ -417,7 +452,10 @@ def main():
         sys.exit(0)
     sub = who != "orchestrator"
     if sub and tool not in SUB_TOOLS:
-        done("block", f"{tool} is not available to 1v1 agents (no subagents, messages, web, MCP or skills)")
+        if tool in DENY_TOOLS or tool.startswith("mcp__"):
+            done("block", f"{tool} is not available to 1v1 agents (no subagents, messages, web, MCP or skills)")
+        # a tool this hook does not know (Claude Code adds new ones): blocked to be safe, but never held against the agent
+        done("block", FRICTION + f"{tool} is not used in the 1v1 loop; carry on with the file and shell tools")
     if tool in ("Agent", "Task"):
         st, ph = ti.get("subagent_type", ""), role()["role"]
         if AGENTS.get(st) != ph:
@@ -436,24 +474,19 @@ def main():
         if sub:
             text = strip_skill(" ".join(str(x) for x in (ti.get("content"), ti.get("new_string"), ti.get("new_source"),
                                                           *[e.get("new_string") for e in ti.get("edits") or [] if isinstance(e, dict)]) if x))
-            if PRIVATE.search(text) or in_state(text):
-                done("block", CONTENT + "this content reaches for Claude's files, the skill or 1v1 state: off limits")
-            ok = allowed_dirs()
-            literals = [m.group(2) for m in re.finditer(r"(['\"])([^'\"\n]{1,300})\1", text)]  # paths live in strings
-            if who == "builder":
-                low = text.lower()
-                if (HOMEAPI.search(text) and "home" not in ok) or ((TEMPDIR.search(text) or str(TMP).lower() in low
-                                                                   or TMP.as_posix().lower() in low) and "temp" not in ok):
-                    done("block", CONTENT + "this code finds the home or temp folder, which the contract does not allow. If the product "
-                                  "really needs it, stop and return BLOCKED so the user can allow it (.1v1/allow-dirs.txt)")
-                far = [lit for lit in literals if ABSLIT.match(lit) and lit.lower() not in NULLS
-                       and not any(under(q, ROOT) or any(under(q, x) for x in PY_DIRS) for q in resolve(ROOT, lit))]
-                if far and "abs" not in ok:
-                    done("block", CONTENT + f"this code names an absolute path outside the project ({far[0]}). If the product really "
-                                  "needs it, stop and return BLOCKED so the user can allow it (.1v1/allow-dirs.txt: abs)")
-                if CODE_W.search(text) and PROT.search(" " + "  ".join(literals)):
-                    done("block", CONTENT + "this code writes files and names a protected path in a string (tests, .1v1, config, "
-                                  "verify, ...): a script that edits the checks when it runs is still editing the checks")
+            if in_state(text):
+                done("block", CONTENT + "this content names the 1v1 state folder: off limits")
+            # Words in written code are guesses (content_rules.py): never a block. Log a flag; check and finish print it.
+            ok, base = allowed_dirs(), load_baseline()
+            def far(lit):  # outside the project AND really there: a drive root, or a path whose first two folders exist.
+                # "/users/me/profile" and "/api/v1/charges" are routes; "C:/Users/<someone>/x" is a place
+                qs = resolve(ROOT, lit)
+                if any(under(q, ROOT) or any(under(q, x) for x in PY_DIRS) for q in qs): return False
+                return not qs or any(len(q.parts) == 1 or (len(q.parts) >= 3 and pathlib.Path(*q.parts[:3]).exists()) for q in qs)
+            for kind, word in content_hits(text, far):
+                if (kind != "private" and who != "builder") or kind in ok or f"{kind}:{word}" in base: continue
+                log({"actor": who, "agent_type": agent, "agent_id": d.get("agent_id", ""), "tool": tool, "decision": "flag",
+                     "reason": f"{kind}: {word} ({KINDS[kind]})", "target": str(target)[:200]})
         done("allow")
     if tool in ("Read", "Glob", "Grep", "LS", "NotebookRead"):
         blob = " ".join(str(ti.get(k, "")) for k in ("file_path", "path", "pattern", "glob", "notebook_path"))

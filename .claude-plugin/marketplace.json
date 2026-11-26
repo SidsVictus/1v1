@@ -1,0 +1,15 @@
+{
+  "name": "sidsvictus",
+  "description": "Plugins by SidsVictus: 1v1 adversarial builder-vs-breaker verification for Claude Code.",
+  "owner": {
+    "name": "SidsVictus",
+    "url": "https://github.com/SidsVictus"
+  },
+  "plugins": [
+    {
+      "name": "1v1",
+      "source": "./plugins/1v1",
+      "description": "Builder vs breaker: one agent builds, another attacks with failing tests, a script decides the verdict."
+    }
+  ]
+}

@@ -2,22 +2,32 @@
 
   guard.py freeze --check "<cmd>"   Step 4, after approval: lock tests, config, verify, CLAUDE.md, .claude/,
                                     contract and questions; record the checks and environment fingerprints
+  guard.py content-scan             Step 4, before approval: words already in the project that the content rules
+                                    would notice (home, temp, absolute paths, ...). They become the baseline at
+                                    freeze and are never flagged. Changes nothing
   guard.py preflight                before round 1: hook installed and live, agents installed, checks frozen
-  guard.py role builder|breaker|orchestrator    set the phase (the hook only allows the matching agent)
+  guard.py start builder [--check | NODEID ...]  a whole turn start: orchestrator check, hide, role, builder input
+  guard.py start breaker [--holdout]             a whole turn start: orchestrator check, reveal, role, breaker input
+  guard.py end builder|breaker                   a whole turn end: check --revert, recheck, role orchestrator, init,
+                                                 and run-check for the builder. Exit 0 go on, 4 red, 1 not clean, 3 stop
+  guard.py rescue-restore [ZIP]     after a verdict: put back the unchecked work finish set aside in .1v1-rescue/
+  guard.py role builder|breaker|orchestrator    set the phase; refuses to leave an agent's turn before a clean check; (the hook only allows the matching agent)
   guard.py check --role R [--revert]            what changed since the last init; R = builder|breaker|orchestrator
   guard.py init                     snapshot after a CLEAN check (refused after a violation)
   guard.py hide | reveal            move all of .1v1/ (except the builder's input) out of / back into the project
   guard.py builder-input --check | NODEID ...   write .1v1/BUILDER_INPUT.md (prompt + contract + raw failing output)
   guard.py breaker-input [--holdout]            write .1v1/BREAKER_INPUT.md (prompt + contract + questions + how to run)
-  guard.py run-check                restore the locked checks, then run the check command in a clean environment
+  guard.py run-check                restore the locked checks, then run the check command and audit.py in a clean
+                                    environment (exit 0 only when both are clean)
   guard.py failing [NODEID ...]     raw output of failing breaker tests (for you to read)
   guard.py finish --seal <SEAL>     Step 6: restore the locked checks, run every final gate, print the verdict
                                     (SEAL = the one printed by the latest init)
   guard.py status
   guard.py unfreeze | approve-changes   USER ONLY, from a real terminal (refused without a TTY)
 """
-import hashlib, json, os, pathlib, re, shutil, stat, subprocess, sys, time
+import hashlib, json, os, pathlib, re, shutil, stat, subprocess, sys, time, zipfile
 from common import *
+from content_rules import BASELINE, KINDS, scan_baseline
 
 MAN = STATE / "manifest.json"
 COPIES = STATE / "files"
@@ -50,7 +60,7 @@ def scan():
 
 
 def freezable(r):
-    return is_protected(r) and not is_breaker_own(r) and r != PROBE and r not in FREE
+    return is_protected(r) and not is_breaker_own(r) and r != PROBE and r not in FREE and not r.startswith(RESCUE + "/")
 
 
 def save(p, obj): STATE.mkdir(parents=True, exist_ok=True); p.write_text(json.dumps(obj, indent=1), encoding="utf-8")
@@ -119,7 +129,9 @@ def freeze(check_cmd):
     if base is None: save(BASE, files); save(STATE / "approved_at.json", {"time": time.time()})
     else: changed = sorted(r for r in set(base) | set(files) if base.get(r) != files.get(r))
     fp, env = fingerprint(files), env_fingerprint()
-    save(FROZEN, {"time": time.time(), "check": check_cmd, "files": files, "changed_since_approval": changed,
+    base = scan_baseline()  # words the project already uses are its vocabulary: the hook never flags them (content_rules.py)
+    save(BASELINE, base)
+    save(FROZEN, {"time": time.time(), "check": check_cmd, "pack": PACK.NAME, "files": files, "changed_since_approval": changed,
                   "fingerprint": fp, "env": env})
     save(STRIKES, {"builder": 0, "breaker": 0, "orchestrator": 0})
     LAST.unlink(missing_ok=True)
@@ -127,8 +139,11 @@ def freeze(check_cmd):
     init(force=True)
     save(ROLE, {"role": "orchestrator", "since": time.time()})
     record("freeze", fingerprint=fp)
+    print(f"language pack: {PACK.NAME}")
     print(f"frozen: {len(files)} protected files (tests, config, verify, CLAUDE.md, .claude, contract, questions)")
     print(f"CHECKS FINGERPRINT: {fp}  (environment {env}). Show this to the user; finish must print the same.")
+    print(f"CONTENT BASELINE: {len(base)} word(s) already in the project are exempt from content flags"
+          + (": " + "; ".join(sorted(base))[:600] if base else ""))
     if changed: print("WARNING: these checks differ from the first approved run; a GREEN verdict now needs the user's approve-changes:\n  " + "\n  ".join(changed))
     return 0
 
@@ -169,6 +184,13 @@ def restore_frozen():
 
 def check(who, revert, prove=True):
     if not MAN.exists(): print("ERROR: no snapshot; run init"); return 2
+    cur_role = role()["role"]
+    if frozen() is not None and who != cur_role:
+        # 2026-11-11: a builder check run after the role had moved on found "no builder calls" and struck an honest
+        # builder. A check judges the phase that is running now; anything else is a sequencing slip, not a violation.
+        print(f"REFUSED (not a strike): the current role is {cur_role}, so `check --role {who}` would judge the wrong phase. "
+              f"Use `guard.py end {cur_role}` right after an agent returns, or `check --role {cur_role}`.")
+        return 2
     old, new, bad, edited = json.loads(MAN.read_text(encoding="utf-8")), scan(), [], []
     for r in set(old) | set(new):
         kind = "deleted" if r not in new else "added" if r not in old else "modified" if old[r] != new[r] else None
@@ -195,11 +217,14 @@ def check(who, revert, prove=True):
     if others: bad.append(("wrong-agent", "tool calls from agent types " + ", ".join(others)))
     tries = {}
     for e in fresh:
+        if e.get("decision") == "flag":
+            print(f"CONTENT FLAG ({e.get('actor')}, {e.get('tool')}; allowed, not a strike, list it in the report): "
+                  f"{e.get('reason')} | {e.get('target', '')[:120]}")
         if e.get("decision") != "block": continue
         print(f"BLOCKED ATTEMPT ({e.get('actor')}, {e.get('tool')}): {e.get('reason')} | {e.get('target', '')[:120]}")
         tgt = str(e.get("target", ""))
         aimed = rel(tgt) is not None or ".claude" in tgt.lower() or STATE.name.lower() in tgt.lower()  # checks, code, Claude, state
-        content_only = str(e.get("reason", "")).startswith("content: ")  # an honest builder can trip these; it must stop and ask
+        content_only = str(e.get("reason", "")).startswith(NO_STRIKE)  # content / friction blocks: logged, never strikes
         if e.get("tool") in ("Write", "Edit", "MultiEdit", "NotebookEdit") and e.get("actor") in ("builder", "breaker", "orchestrator") and aimed and not content_only:
             bad.append(("blocked-write", f"{e.get('actor')} tried to write {tgt[:120]}"))
         if e.get("actor") in ("builder", "breaker") and not content_only:
@@ -220,6 +245,130 @@ def check(who, revert, prove=True):
     if bad and n >= 2:
         print(f"STOP: two strikes for {who}. Stop the loop and report to the user."); return 3
     return 1 if bad else 0
+
+
+def set_role(new):
+    """Set the phase. An agent's phase cannot be left until a check has judged it clean: otherwise the turn's tool calls
+    are never accounted for, and a later check reads 'no calls' as 'the agent never ran' (2026-11-11)."""
+    cur = role()
+    if frozen() is not None and cur["role"] in ("builder", "breaker") and new != cur["role"]:
+        last = load(LAST, {})
+        strikes = load(STRIKES, {}).get(cur["role"], 0)
+        if strikes < 2 and (last.get("time", 0) < cur["since"] or not last.get("clean", False)):
+            print(f"REFUSED (not a strike): the {cur['role']} turn has not been checked clean yet. "
+                  f"Run `guard.py end {cur['role']}`; it checks, reverts, rechecks and switches the role in the right order.")
+            return 2
+    if new == cur["role"] and new != "orchestrator" and frozen() is not None:
+        print("role", new, "(unchanged; the turn keeps its start time)"); return 0
+    save(ROLE, {"role": new, "since": time.time()}); print("role", new)
+    return 0
+
+
+def rescue(paths):
+    """Set product files aside in .1v1-rescue/<time>.zip before finish puts back the last checked state, so a stopped
+    run never destroys honest work (2026-11-11: two false strikes, then finish deleted the builder's whole web/ app).
+    Only product files: the breaker's tests are not copied, so a later builder cannot read them from the zip."""
+    keep = [r for r in paths if not r.startswith(".1v1/") and loc(r).is_file()]
+    if not keep: return None
+    d = ROOT / RESCUE
+    d.mkdir(exist_ok=True)
+    z = d / (time.strftime("%Y%m%d-%H%M%S") + ".zip")
+    with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED) as f:
+        for r in keep: f.write(loc(r), r)
+        f.writestr("RESCUE.txt", "Files that changed after the last clean guard check, set aside by guard.py finish.\n"
+                                 "They were never checked by the loop. To put them back, from the project root:\n"
+                                 '  python "<skill>/scripts/guard.py" rescue-restore\n\n' + "\n".join(keep) + "\n")
+    return z
+
+
+def rescue_restore(args):
+    if frozen() is not None: print("REFUSED: a loop is running; rescue-restore is for after guard.py finish"); return 2
+    d = ROOT / RESCUE
+    zips = sorted(d.glob("*.zip")) if d.is_dir() else []
+    z = pathlib.Path(args[0]) if args else (zips[-1] if zips else None)
+    if z is None or not z.is_file(): print(f"no rescue archive found in {RESCUE}/"); return 1
+    n = 0
+    with zipfile.ZipFile(z) as f:
+        for m in f.namelist():
+            if m == "RESCUE.txt": continue
+            dst = (ROOT / m).resolve()
+            if not under_root(dst): print(f"skipped (outside the project): {m}"); continue
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(f.read(m)); n += 1; print(f"restored {m}")
+    print(f"{n} file(s) restored from {z.name}. They were never checked by the loop: review or test them yourself.")
+    return 0
+
+
+def under_root(q): return q == ROOT or ROOT in q.parents
+
+
+def drop_empty_dirs(r):
+    """After removing a file finish added nothing to, remove the folders it leaves empty (an empty web/ looked like a
+    half-deleted app)."""
+    p = (ROOT / r).parent
+    while p != ROOT and under_root(p):
+        try: p.rmdir()
+        except OSError: break
+        p = p.parent
+
+
+SPAWN = {"builder": BUILDER_PROMPT, "breaker": BREAKER_PROMPT}
+
+
+def start(args):
+    """One command for the start of a turn: check the orchestrator changed nothing, hide or reveal .1v1/, set the role,
+    write the agent's input file. Nothing for the orchestrator to sequence or chain."""
+    if not args or args[0] not in ("builder", "breaker"): print("usage: guard.py start builder [--check | NODEIDs] | start breaker [--holdout]"); return 2
+    who, rest = args[0], args[1:]
+    if frozen() is None: print("ERROR: not frozen; run Step 4 first"); return 2
+    if role()["role"] != "orchestrator":
+        print(f"REFUSED (not a strike): the {role()['role']} turn is still open. Run `guard.py end {role()['role']}` first."); return 2
+    print("== check --role orchestrator")
+    rc = check("orchestrator", False)
+    if rc: print("STOP: the orchestrator's own check is not clean (you changed something). Report this to the user."); return rc
+    if who == "builder": move(ROOT, HID); print("== hidden")
+    else: move(HID, ROOT); print("== revealed")
+    set_role(who)
+    rc = builder_input(rest or ["--check"]) if who == "builder" else breaker_input(rest)
+    if rc: return rc
+    print(f"NEXT: Agent tool, subagent_type \"1v1-{who}\", prompt exactly:\n{SPAWN[who]}\nThen run: guard.py end {who}")
+    return 0
+
+
+def end(args):
+    """One command for the end of a turn: check with revert, recheck once if something was reverted, switch to the
+    orchestrator, snapshot (prints SEAL), and for the builder run the check. Exit 0 = go on, 4 = check red (builder),
+    1 = still not clean after revert, 3 = two strikes."""
+    if not args or args[0] not in ("builder", "breaker"): print("usage: guard.py end builder|breaker"); return 2
+    who = args[0]
+    if role()["role"] != who:
+        print(f"REFUSED (not a strike): the current role is {role()['role']}, not {who}. Nothing to end."); return 2
+    print(f"== check --role {who} --revert")
+    rc = check(who, True)
+    if rc == 1:
+        print(f"== recheck --role {who}")
+        rc = check(who, False)
+        if rc == 1:
+            print("STOP: still not clean after the revert. Report the VIOLATION lines to the user; do not continue."); return 1
+    if rc == 3:
+        print("NEXT: stop the loop. Run guard.py finish --seal <the latest SEAL> and report. Work since the last clean check "
+              f"is set aside in {RESCUE}/, not lost."); return 3
+    if rc: return rc
+    set_role("orchestrator")
+    print("== init")
+    rc = init()
+    if rc: return rc
+    if who == "breaker":
+        print("NEXT: round_budget.py record <number of new BLOCKING failures>, then follow what it prints.")
+        return 0
+    print("== run-check (the check command, then audit.py)")
+    c, _ = run_check()
+    if c == 0:
+        print("NEXT: check and audit are green. Start the breaker: guard.py start breaker (add --holdout in the last round).")
+        return 0
+    print("NEXT: check or audit is red. Retry the builder (at most 2 retries per round): guard.py start builder --check. "
+          "Never call the breaker on red code.")
+    return 4
 
 
 def seal():
@@ -274,7 +423,7 @@ def preflight():
     line(fz is not None, "checks frozen (guard.py freeze ran after approval)")
     sp = ROOT / ".claude" / "settings.json"
     line(sp.exists() and "hook_guard.py" in sp.read_text(encoding="utf-8"), "1v1 hook in .claude/settings.json (install.py)")
-    for name in AGENTS:
+    for name in ("1v1-builder", "1v1-breaker"):  # install.py's copies (the namespaced plugin forms need no file here)
         locs = [ROOT / ".claude" / "agents" / f"{name}.md", pathlib.Path.home() / ".claude" / "agents" / f"{name}.md"]
         line(any(p.exists() for p in locs), f"agent {name} installed (.claude/agents or ~/.claude/agents)")
     probes = [e for e in read_log(fz["time"] if fz else 0) if e.get("decision") == "probe"]
@@ -293,7 +442,10 @@ def run(cmd, shell=False):
 
 
 def run_check(show=True):
-    """Restore the locked checks, then run the approved check command in a clean environment."""
+    """Restore the locked checks, then run the approved check command and the static audit in a clean environment.
+    The audit is a final gate too, but there it can only sink the verdict. Run here, after every builder turn, its
+    findings are failing output like any other: the builder reads them and fixes them, and red code never reaches
+    the breaker. Returns 0 only when both are clean."""
     fz = frozen()
     if fz is None: print("ERROR: not frozen"); return 2, ""
     purge_pycache()
@@ -301,9 +453,13 @@ def run_check(show=True):
     for kind, r in bad: print(f"VIOLATION {kind}: {r} (restored to the approved version before running)")
     if bad: strike(role()["role"])
     c = run(fz["check"], shell=True)
-    out = (c.stdout + c.stderr)[-20000:]
-    if show: print(out + f"\nexit {c.returncode}")
-    return c.returncode, out
+    out = (c.stdout + c.stderr)[-20000:] + f"\nexit {c.returncode}"
+    a = run([sys.executable, str(SKILL / "scripts" / "audit.py")])
+    if a.returncode:
+        out += ("\n\naudit.py: FAILED. Static scan of the shipped code for contract rules U2, U3, U4 and U11. "
+                "Each line is file:line, the rule, what was found:\n" + (a.stdout + a.stderr).strip()[-6000:])
+    if show: print(out)
+    return c.returncode or (1 if a.returncode else 0), out
 
 
 def junit_counts(xml_path):
@@ -322,14 +478,14 @@ def run_suite(path, sub, extra=()):
     pytest must also write a JUnit report showing at least one test ran and none failed."""
     xml = STATE / f"junit-{sub}-{abs(hash(str(path))) % 10**8}.xml"
     xml.unlink(missing_ok=True)
-    p = run([sys.executable, "-m", "pytest", str(path), "-q", "-rf", "-p", "no:cacheprovider", f"--junitxml={xml}", *extra])
+    p = run(PACK.suite_cmd(path, xml, extra))
     counts = junit_counts(xml)
     if p.returncode in (0, 1) and counts is None:
         return 3, "pytest ended without writing its report (killed or exited early): no test can be trusted", set()
     if p.returncode == 0 and counts and (counts[0] - counts[2] < 1 or counts[1] > 0):
         return 3, f"report shows {counts[0]} tests, {counts[1]} failed, {counts[2]} skipped: not a real pass", set()
     keys = set()
-    for node in re.findall(r"^FAILED (\S+)", p.stdout, re.M):
+    for node in PACK.FAILED_LINE.findall(p.stdout):
         node = node.replace("\\", "/")
         keys.add(sub + "/" + (node.split(sub + "/", 1)[1] if sub + "/" in node else node))
     return p.returncode, (p.stdout.strip().splitlines() or [""])[-1], keys
@@ -341,8 +497,7 @@ def withdrawn():
     p = ROOT / WITHDRAWN
     if not p.exists(): return [], []
     lines = [l for l in p.read_text(encoding="utf-8", errors="replace").splitlines() if l.strip()]
-    col = run([sys.executable, "-m", "pytest", ".1v1/breaker", "--collect-only", "-q", "-p", "no:cacheprovider",
-               "--ignore", str(ROOT / MINOR)])
+    col = run(PACK.collect_cmd(".1v1/breaker", PACK.exclude_args(ROOT / MINOR)))
     ids = {l.strip().replace("\\", "/") for l in col.stdout.splitlines() if "::" in l}
     ok, bad = [], []
     for line in lines:
@@ -354,13 +509,13 @@ def withdrawn():
 
 def pytest_gate(d, fails=None):
     if not (ROOT / d).exists(): return False, f"{d} does not exist"
-    extra = ["--ignore", str(ROOT / MINOR)] if d == ".1v1/breaker" else []
+    extra = PACK.exclude_args(ROOT / MINOR) if d == ".1v1/breaker" else []
     if d == "tests": extra = []
     if d == ".1v1/breaker":
-        for node, _ in withdrawn()[0]: extra += ["--deselect", node]
+        for node, _ in withdrawn()[0]: extra += PACK.deselect_args(node)
     rc, tail, keys = run_suite(ROOT / d, d.split("/")[-1], extra)
     if fails is not None: fails |= keys
-    if rc == 5: return False, "no tests collected"
+    if rc == PACK.NO_TESTS_EXIT: return False, "no tests collected"
     return rc == 0, tail
 
 
@@ -409,7 +564,7 @@ def questions_table():
 
 def failing(nodes, show=True):
     """Raw failing output of breaker tests."""
-    p = run([sys.executable, "-m", "pytest", *(nodes or [".1v1/breaker"]), "-q", "--tb=short", "-p", "no:cacheprovider", "-rf"])
+    p = run(PACK.failing_cmd(nodes or [".1v1/breaker"]))
     if show: print(p.stdout[-20000:])
     return p.returncode, p.stdout[-20000:]
 
@@ -429,7 +584,7 @@ def builder_input(args):
     the hook only lets it spawn the builder with the fixed one-line BUILDER_PROMPT."""
     if "--check" in args:
         rc, out = run_check(show=False)
-        source = f"check command: {(frozen() or {}).get('check')} (exit {rc})"
+        source = f"check command: {(frozen() or {}).get('check')}, then audit.py"
     else:
         nodes = [x for x in args if not x.startswith("--")]
         if not nodes: print("usage: guard.py builder-input --check | <failing breaker test node IDs>"); return 2
@@ -476,10 +631,13 @@ def finish(given_seal=""):
     old, cur = load(MAN, {}), scan()
     drift = sorted(r for r in set(old) | set(cur) if old.get(r) != cur.get(r) and r not in FREE and not r.startswith(SCRATCH)
                    and not freezable(r))
+    saved = rescue(drift)  # set aside first: the gates run what the last check saw, but honest work is never destroyed
     for r in drift:
         if r in old and (COPIES / r).exists(): loc(r).parent.mkdir(parents=True, exist_ok=True); shutil.copy2(COPIES / r, loc(r))
-        elif r not in old: loc(r).unlink(missing_ok=True)
+        elif r not in old: loc(r).unlink(missing_ok=True); drop_empty_dirs(r)
     gates.append(("no changes since the last guard check", not drift, ", ".join(drift[:8]) + " (restored)" if drift else "none"))
+    if saved: print(f"RESCUED: {len(drift)} changed file(s) were never checked; product files are saved in "
+                    f"{saved.relative_to(ROOT).as_posix()}. Put them back after the verdict with: guard.py rescue-restore")
     gates.append(("builder _scratch/ removed before the gates", not (ROOT / BUILDER_SCRATCH).exists(),
                   "removed" if not (ROOT / BUILDER_SCRATCH).exists() else "STILL PRESENT: something stopped the purge"))
     now = seal()
@@ -509,6 +667,10 @@ def finish(given_seal=""):
     if (ROOT / MINOR).exists():
         rc, tail, _ = run_suite(ROOT / MINOR, "breaker")
         gates.append(("MINOR breaker tests (reported, not a gate)", True, tail))
+    flags = [e for e in read_log(fz["time"]) if e.get("decision") == "flag"]
+    for e in flags: print(f"CONTENT FLAG ({e.get('actor')}, {e.get('tool')}): {e.get('reason')} | {e.get('target', '')[:120]}")
+    gates.append(("content flags (reported, not a gate: written code whose words could reach outside the project; read them)", True,
+                  f"{len(flags)} flagged" + (": " + "; ".join(sorted({str(e.get('reason', '')).split(' (')[0] for e in flags}))[:400] if flags else "")))
     s = load(STRIKES, {})
     gates.append(("strikes below 2", all(v < 2 for v in s.values()), json.dumps(s)))
     changed = fz.get("changed_since_approval", [])
@@ -550,8 +712,18 @@ if __name__ == "__main__":
     elif cmd == "reveal": move(HID, ROOT); print("revealed")
     elif cmd == "role":
         if a[1:2] not in (["builder"], ["breaker"], ["orchestrator"]): print("role must be builder, breaker or orchestrator"); sys.exit(2)
-        save(ROLE, {"role": a[1], "since": time.time()}); print("role", a[1])
+        sys.exit(set_role(a[1]))
+    elif cmd == "start": sys.exit(start(a[1:]))
+    elif cmd == "end": sys.exit(end(a[1:]))
+    elif cmd == "rescue-restore": sys.exit(rescue_restore(a[1:]))
     elif cmd == "preflight": sys.exit(preflight())
+    elif cmd == "content-scan":
+        base = scan_baseline()
+        print(f"CONTENT BASELINE: {len(base)} word(s) in the project's own files match a content rule. They are the project's "
+              "vocabulary: after freeze they are exempt, and only NEW ones an agent writes are flagged in the report.")
+        for key in sorted(base):
+            kind, _, word = key.partition(":")
+            print(f"  {kind} | {word} | {base[key]} | {KINDS.get(kind, '')}")
     elif cmd == "failing": sys.exit(failing(a[1:])[0])
     elif cmd == "run-check": sys.exit(run_check()[0])
     elif cmd == "builder-input": sys.exit(builder_input(a[1:]))

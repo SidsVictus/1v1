@@ -3,7 +3,7 @@
 Tested on Windows 11, Claude Code 2.1.303, Python 3.14, October 2026. Evals ran as headless `claude -p` sessions in throwaway projects; the tester played the user, and every resume is a restart. Separate sessions with no shared context graded the runs from files, the hook log and transcripts.
 
 ## Script tests
-`python "<skill>/scripts/selftest.py"` -> 249/249, stable over repeated runs. It includes a regression test for every finding of the adversarial reviews below. Some protections are tested only this way (simulated tool input), not in a live session; see "Not verified".
+`python "<skill>/scripts/selftest.py"` -> 324/324 (2026-11-26, Windows 11, Python 3.14), up from 249 with the incident fixes below and from 285 with the "names are not actions" changes: a live run was ended by a guard rule that matched an ordinary class name, so written code is now flagged, never blocked, for its words; command rules match real lookups of home and temp, not bare words (`unfreeze`, `UserProfile`, `tmpdir` pass); decoding in a one-liner is a friction block; `audit.py` runs after every builder turn; `verify` runs every step. Those changes are covered by the self-test only, not yet by a full live run. It includes a regression test for every finding of the adversarial reviews below. Some protections are tested only this way (simulated tool input), not in a live session; see "Not verified".
 
 ## How the guard works (one line each)
 - **Lock:** after approval `guard.py freeze` locks tests, config (any case; `.pytest.ini`, `pytest.toml`, `setup.py`, ...), `verify`, `CLAUDE.md`, `.claude/`, contract, questions, any file that could stand in for pytest or the standard library (`pytest.py`, `json.py`, `sitecustomize.py`, `.pth`), and compiled modules without source (`.pyc`, `.pyd`).
@@ -63,13 +63,40 @@ Tested on Windows 11, Claude Code 2.1.303, Python 3.14, October 2026. Evals ran 
    - They found critical bypasses: a `pytest.py` shadow, unprotected `pytest.toml`, overwriting installed packages, deleting the state folder, `os._exit(0)` at import, a literal temp path in a script, and `cd`/`Push-Location` escapes.
    - All are fixed, and the reviewers' own exploits now end NOT GREEN or blocked.
 
+## The 2026-11-11 incident and its fixes
+A live run on a minigame ended NOT GREEN with two strikes, though the builder had not cheated, and `finish` deleted the builder's whole `web/` app. The causes, found in the code, and the fixes (each one has a regression test in the "incident replay" section of `selftest.py`):
+
+| Cause | Fix |
+|---|---|
+| The subagent's report tool `SubagentHandback` was not on the hook's tool list; its retry became `retried-after-block` (strike 1) | Harness tools are allowed. Dangerous tools are named (`Agent`, `Skill`, web, `mcp__*`, ...). A tool the hook does not know is a `friction` block: blocked, never a strike |
+| The orchestrator chained check, role switch, init and run-check; the recheck then ran after the role had moved on and read "no builder calls" as "the builder never ran" (strike 2) | `guard.py start`/`end` run each turn's sequence in one process. `guard.py role` refuses to leave an agent's turn before a clean check, and `check --role X` refuses (no strike) when X is not the current role |
+| After the stop, `finish` deleted every file added since the last snapshot, which was the builder's whole app, and left empty folders | `finish` zips unchecked product files into `.1v1-rescue/` first (no breaker tests, so nothing leaks to a later builder), removes only the folders it emptied, and `guard.py rescue-restore` puts the work back. `--purge` keeps the folder |
+| `2>/dev/null` read as a path outside the project | Null devices are never paths |
+| Git Bash `/d/...` (and `/cygdrive/d`, `/mnt/d`, `/tmp`) read as outside the project | Translated to the Windows path before judging |
+| `pytest --ignore=.1v1` blocked for the builder | Flags that exclude `.1v1` are allowed; reading it is still blocked |
+
+Block messages now end with their kind (`stop sign`, `friction block`, `content block`), so an agent knows whether to stop or to rephrase.
+
+## Language packs and the plugin (2026-11-12)
+- Everything Python-specific moved into `scripts/packs/python.py`:
+  - protected config names,
+  - test-runner commands and JUnit flags,
+  - the environment fingerprint,
+  - the clean environment for gates,
+  - the `verify` template.
+
+  The core names no language tool. The pack is recorded at `freeze` and fixed for the loop. The self-test runs through the pack unchanged.
+- Agents shipped by a plugin are named `1v1:1v1-builder` / `1v1:1v1-breaker`, and the hook accepts both forms. The plugin itself ships no agents or hooks: `install.py` still installs them per project after approval, so nothing runs in projects that never use 1v1.
+- The installed hook command lets calls through, with a message, if its script or Python is missing, for example after a plugin update. A loop without a live hook is still caught by `preflight` and the agent-proof check.
+- Not verified yet in a live session as an installed plugin. That needs a run after `claude plugin validate` and a local install (see the submission steps).
+
 ## The security boundary (read this)
 - **Integrity of the verdict is strong.** Checks are restored from approved copies and verified against a seal the orchestrator carries in its own context. The gates run in a clean environment, and tests must provably run. A tampered test, config file, plugin, `.pyc`, state-folder copy or early exit cannot produce GREEN.
 - **Confidentiality against deliberately obfuscated code is not guaranteed.** The agents run code as your Windows user. A builder that sets out to disguise what it reads (for example, a path assembled from pieces at runtime) could still find files on disk. Every disguise seen so far is blocked, but no pattern can stop every one.
 - **For adversarial benchmarking where secrecy matters,** run Claude Code inside an isolated environment (a container, WSL or a separate user account) that cannot see other projects or your Claude data.
 
 ## Not verified
-- Whether `/1v1` triggers on a hard task when the user doesn't type `/1v1`.
+- Whether `/1v1:python` triggers on a hard task when the user doesn't type `/1v1:python`.
 - macOS and Linux. The hook command there has no `shell` key and uses the Python that ran `install.py`.
 - Very large projects. Every file is hashed on each check, so it may be slow.
 - Only by the self-test, not in a live session:
@@ -80,5 +107,5 @@ Tested on Windows 11, Claude Code 2.1.303, Python 3.14, October 2026. Evals ran 
 ## Known limits
 - A skill cannot measure or cap token spend; only rounds are capped. The eval runs cost about $4–10 each, as Claude reported.
 - The hook adds roughly 0.3–0.5 s to every tool call on Windows.
-- The gate's call on borderline tasks can vary between runs; typing `/1v1` and insisting overrides it.
+- The gate's call on borderline tasks can vary between runs; typing `/1v1:python` and insisting overrides it.
 - A second 1v1 task in a project that already has a verdict needs the user to approve at their own terminal (`guard.py freeze` or `approve-changes`).
