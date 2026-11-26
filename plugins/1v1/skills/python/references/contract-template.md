@@ -54,6 +54,7 @@ Rounds: 3 | No-new-failure streak: 2 | Cost: rough estimate only (not measured o
 
 ## Writing rules
 
+- For code that already exists, every finding from discovery (SKILL.md Step 3) is an R rule or a listed non-goal. A finding that is in neither is a hole the loop cannot see (2026-11-26: a run missed a broken simulation, a wrongly paired history record and a server that failed silently; all three were outside its contract, and a plain session that simply ran the program found them).
 - Rewrite any rule that uses "should", "properly", "robust", "clean". Replace with an observable behaviour.
 - Never let the contract say how to implement. It says what must hold.
 - A task rule or non-goal that conflicts with a U rule (for example "no dry-run flag" vs U8) is a waiver: list it under Waivers, never leave it implicit.

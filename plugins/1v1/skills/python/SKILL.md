@@ -64,6 +64,8 @@ Read `references/contract-template.md`, `references/universal-contract.md` and `
 Run `find_check.py` (no flags; it only looks). If it prints `NO CHECK COMMAND`, tell the user that `find_check.py --create` will write `./verify` (a Python script: pytest, mypy, ruff, skipping `.1v1/`; run as `python verify`), and run it with `--create` only after they agree. Run `time_check.py "<check command>"`; over 60s it writes `verify-fast` for the loop. Record the command in `CLAUDE.md` inside a `<!-- 1v1:start -->` ... `<!-- 1v1:end -->` block and leave the rest of the file alone. If no runnable check exists after this, stop and tell the user. Never build blind.
 
 ## Step 3 - Contract, questions, seed tests
+**Discover first, when the task touches code that already exists.** The breaker attacks only what the contract says, so a problem that is not written there is never found. Before you write a single rule: read the code the task touches, then run the program the way its users do (start it and feed it its real inputs: settings, files, messages, replies from the services it calls) and watch what it does. Change nothing: probes are commands, not files. List everything that is wrong, fragile or surprising: crashes, hangs and stalls, features that do nothing, results that look wrong. Every item becomes an R rule, or goes under Non-goals with the reason. If nothing exists yet, skip this.
+
 1. Build `.1v1/contract.md`: `references/universal-contract.md` (U1-U16, copied unchanged) + a task part from the template. Seed `.1v1/questions.md` with all of G1-G16, then derive T-questions from the Interface. Ask at most 3 multiple-choice questions, only where a wrong guess is costly, each with a recommended default. Real sample data must come from the user. Offer the optional question list; append each user question verbatim as Q1, Q2...
 2. **Seed tests (greenfield):** if no existing test exercises the Interface, write `tests/test_contract_seed.py` whose first line is `# created by 1v1`: one black-box acceptance test per R rule, through the Interface only. Run `python -m ruff check tests` and `python -m mypy tests` until both are clean. These are frozen at approval: you cannot fix them later, so get them right now.
 3. Run the check command. Before the build it must fail only because the Interface does not exist yet (import error, missing command) or, when the task hardens code that already exists, because that code does not meet the new rules yet. Any other failure must be settled before the lock:
@@ -74,6 +76,7 @@ Run `find_check.py` (no flags; it only looks). If it prints `NO CHECK COMMAND`, 
 
 ## Step 4 - One approval, then lock
 1. Run `install.py --dry-run` and `guard.py content-scan`. Show on one screen:
+   - the discovery list from Step 3, if the code already existed: each finding with the R rule that covers it, or the reason it is a non-goal
    - the contract, with any U rule the task part waives or changes listed by ID and reason (a waiver nobody sees is a violation), and for each R rule a one-line note on how it can be met (if you are not sure it can be met, say so now, not in the report)
    - the seed tests (each name and what it checks)
    - rounds (default 3) and the no-new-failure streak (default 2). The round cap is the only hard limit
