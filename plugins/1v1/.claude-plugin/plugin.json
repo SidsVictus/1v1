@@ -1,8 +1,8 @@
 {
   "name": "1v1",
-  "displayName": "1v1: Builder vs Breaker",
-  "version": "1.1.0",
-  "description": "A builder agent writes the code, a separate breaker agent attacks the running result with failing tests, and only a script decides the verdict. Tests and config are locked, tampering is blocked by a hook and reverted, and hidden holdout tests catch fixes patched to the test. For high-stakes Python work: payments, security, migrations.",
+  "displayName": "1v1: Builder & Breaker",
+  "version": "2.0.0",
+  "description": "A breaker agent attacks your existing Python code and hands back only failing tests that prove each problem. A script confirms every failure by running it twice, and a builder agent then advises how to fix each one without changing your code. Hidden tests check that later fixes are general. For high-stakes Python work: payments, security, data handling.",
   "author": {
     "name": "SidsVictus",
     "url": "https://github.com/SidsVictus"
@@ -10,5 +10,18 @@
   "homepage": "https://github.com/SidsVictus/1v1",
   "repository": "https://github.com/SidsVictus/1v1",
   "license": "MIT",
-  "keywords": ["testing", "adversarial", "verification", "anti-cheat", "python", "pytest", "tdd", "code-quality"]
+  "keywords": [
+    "testing",
+    "adversarial",
+    "verification",
+    "anti-cheat",
+    "python",
+    "pytest",
+    "tdd",
+    "code-quality"
+  ],
+  "agents": [
+    "./skills/python/agents/1v1-breaker.md",
+    "./skills/python/agents/1v1-builder.md"
+  ]
 }

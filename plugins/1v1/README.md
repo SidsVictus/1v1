@@ -1,65 +1,62 @@
-# 1v1: Builder vs Breaker
+# 1v1: Builder & Breaker
 
-A Claude Code plugin for high-stakes Python work: payments, security, data migrations, anything irreversible.
+A Claude Code plugin that attacks existing Python code before you rely on it: payments, security, data handling, anything where a hidden defect is expensive.
 
-Models grade their own work too kindly and can game tests they cannot pass. 1v1 splits the job:
-- a **builder** agent writes the code;
-- a separate **breaker** agent attacks the running result and can return only failing tests;
-- a **script**, not a model, decides the verdict.
+Models grade their own work too kindly. 1v1 (Builder & Breaker) gives the checking to someone else:
+- a **breaker** agent attacks your running code and can hand back only failing tests;
+- a **script**, not a model, runs every test twice and keeps only the failures that repeat;
+- a **builder** agent then advises how to fix each one. It cannot write or run anything.
 
-The builder never sees the breaker's test files, its question list or the hidden holdout tests. A fix patched to one failing test is caught by tests it has never seen.
+Your code is not changed by a run. You apply the fixes, and the script checks them against the breaker's tests and against hidden tests the fixer never saw.
+
+**Status.** Versions 1.0 to 1.2, a full build-and-attack loop with a hook-based guard, failed most of the author's tests against a single Claude session: the loop was not cost-efficient and usually ended NOT GREEN before it had run in full. Version 2.0 removes both the loop and the guard. This new version has not yet been tested. The plugin is not meant for ordinary Python tasks, and it has not yet been reviewed for security issues.
 
 ## Install
 ```
 /plugin install 1v1 --marketplace SidsVictus/1v1
 ```
-Then install the test tools in your Python: `pip install pytest hypothesis mypy ruff`.
+Then install the test tools in your Python: `pip install pytest hypothesis`.
+
+The plugin ships its two agents. Nothing is installed into your project, and no restart is needed.
 
 ## Use
-- Type `/1v1:python <your task>` in Claude Code.
-- It also triggers on requests like "make sure it actually works", "don't fake it", "stress test this".
+- Type `/1v1:python <what to attack>` in Claude Code.
+- It also triggers on requests like "break it", "is this hole-proof", "stress test this".
+- After you have fixed what it found, type `/1v1:python verify`.
 - Small, easily checked changes are declined: it offers to do them directly instead.
 
 What happens:
-1. Claude writes a contract (the rules the code must meet) and a question list.
-2. You approve them on **one screen**. Nothing in your project changes before that.
-3. Checks are locked.
-4. The builder and the breaker take turns, 3 rounds by default.
-5. `guard.py finish` runs every gate and prints `VERDICT: GREEN` or `NOT GREEN` with the reasons.
+1. Claude reads the code and writes a short target: what to attack, what the code promises and what is off limits. You agree to it once.
+2. The breaker attacks the running code and writes failing tests.
+3. The script undoes any change outside `.1v1/`, runs every test twice and keeps the failures that repeat.
+4. The builder advises a fix for each proven failure.
+5. You get a report. No code was changed.
+6. After your fixes, `verify` reruns the tests and the hidden tests and shows whether any test was edited.
 
 ## Requirements
 - Claude Code.
-- Python **3.12 or newer** on `PATH`.
-- pytest. A project with no check command also needs mypy, ruff and hypothesis: 1v1 asks before it writes a `./verify` script.
-- Tested on Windows 11. Not yet verified on macOS or Linux.
+- Python **3.12 or newer** on `PATH`, with pytest. Hypothesis is recommended.
+- Developed on Windows 11. Not yet verified on macOS or Linux.
 
 ## What it runs, writes and sends
-Everything runs **locally**. The plugin makes **no network calls** and sends nothing anywhere. Its scripts are plain, readable Python in `skills/python/scripts/`.
+Everything runs **locally**. The plugin makes **no network calls** and sends nothing anywhere. Its one script is plain, readable Python: `skills/python/scripts/onev1.py`.
 
-**It runs** the Python scripts in `skills/python/scripts/`:
-- `guard.py`, the lock and referee;
-- `hook_guard.py`, the hook;
-- `install.py`, `find_check.py`, `time_check.py`, `round_budget.py` and `audit.py`;
-- your project's own check command (tests, type check, lint).
+**It runs** that script, your project's own tests, and the tests the breaker writes. The breaker also runs your code to attack it, so keep real services and production data out of reach: the target lists what is off limits, but that rule is not enforced by code.
 
-**After you approve, it writes into your project:**
+**It writes:**
 
 | Path | What |
 |---|---|
-| `.claude/settings.json` | one PreToolUse hook running `hook_guard.py` on every tool call in this project. It is idle outside a running loop |
-| `.claude/agents/1v1-builder.md`, `1v1-breaker.md` | the two agents. An existing file with the same name is backed up and restored on uninstall |
-| `.1v1/` | contract, questions, the breaker's tests, scratch space |
-| `./verify`, `./verify-fast`, `tests/test_contract_seed.py`, a block in `CLAUDE.md` | only when needed, and each one is shown at approval |
-| `.1v1-rescue/` | only if a run stops with unchecked work: that work is zipped here instead of deleted |
+| `.1v1/` in your project | the target, the breaker's tests, each agent's input file and the report |
+| `~/.claude/1v1/<id>/` | a snapshot of your project, the hidden tests and the run's records |
 
-**Outside your project** it writes a state folder in the system temp folder (snapshots, hook log, strikes) and a small record under `~/.claude/1v1-records/`.
+It installs no hook and changes no setting. If an agent changes a file outside `.1v1/`, the script puts it back from the snapshot and keeps the changed version aside.
 
-**To remove everything:** `python "<plugin>/skills/python/scripts/install.py" --uninstall --purge`. Add `--dry-run` to preview. `.1v1-rescue/` is kept, because it is your work.
+**To remove everything:** `python "<plugin>/skills/python/scripts/onev1.py" clean`.
 
 ## Cost
-- A run uses several agents and many tokens. Earlier test runs cost about $4–10 each.
-- Claude Code's `/cost` shows the real figure.
-- Only rounds are capped; the skill cannot cap spend.
+- A run is one breaker pass and one advisory pass. There are no rounds.
+- The skill cannot measure or cap token spend. Claude Code's `/cost` shows the real figure.
 
 ## License
-MIT. Source, documentation and test results: https://github.com/SidsVictus/1v1
+MIT. Source and documentation: https://github.com/SidsVictus/1v1

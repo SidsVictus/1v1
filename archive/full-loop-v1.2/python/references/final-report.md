@@ -53,7 +53,7 @@ All U and task rules.
 - <irreversible actions awaiting approval, judgement questions, BLOCKED reasons>
 
 ## Run summary
-Rounds used: x/limit | Strikes: n | Stop reason: <streak | rounds | budget | user>
+Rounds used: x/limit (rounds the user added at the cap: n) | Strikes: n | Stop reason: <streak | rounds | user chose to finish at the cap | user>
 Cost: not measured by the skill (see Claude Code `/cost`); the pre-run estimate was <range>. Rounds and attempts are counted exactly.
 ```
 
